@@ -390,19 +390,22 @@ def main() -> int:
         node_css = main_dash["configuration"]["widgets"]["node_status"]["config"]["settings"]["markdownCss"]
         check("node status data rows use aligned label/value columns",
               "grid-template-columns:minmax(110px,42%) minmax(0,1fr)" in node_css)
-        check("critical node status turns red",
-              ".js-node.crit{" in node_css
-              and "background:#c62828" in node_css
-              and ".js-node.crit .js-node-status{background:#b71c1c;color:#fff" in node_css)
+        check("critical node status uses a light-red emphasis, not a warning panel",
+              ".js-node.crit{border-left-color:#c62828;background:#fff6f6;}" in node_css
+              and ".js-node-status.crit{background:#ffebee;color:#b71c1c;}" in node_css)
         check("offline nodes show no recent flow reading",
               'flow = "No recent reading"' in node_js)
         system_css = status_widget["config"]["settings"]["markdownCss"]
-        check("critical state renders an in-widget alert panel",
-              "js-critical-alert" in status_js
-              and "role=\"alert\"" in status_js
-              and "js-system-incident" in system_css
-              and "background:#b71c1c" in system_css
-              and "position:fixed" not in system_css)
+        check("overall status is fact-only, with no incident panel or red alert banner",
+              "js-critical-alert" not in status_js
+              and "role=\"alert\"" not in status_js
+              and "js-system-incident" not in system_css
+              and "Incident" not in status_js
+              and "position:fixed" not in system_css
+              and "SYSTEM STATUS: " in status_js)
+        check("status widget keeps the previous area-status title",
+              status_widget["config"]["title"] ==
+              "JalSanket Water Safety · Rasuwa Monitoring Area")
         check("overall status names the demonstration owner and area",
               "Municipal Water Monitoring Authority" in status_js
               and "Rasuwa Monitoring Area" in status_js
@@ -415,6 +418,10 @@ def main() -> int:
               "Demonstration hierarchy" in main_dash["configuration"]["description"]
               and "no real municipal ownership" in
               main_dash["configuration"]["description"].lower())
+        map_settings = main_dash["configuration"]["widgets"]["node_map"]["config"]["settings"]
+        check("map markers and tooltips contain no incident language",
+              all("Incident" not in map_settings[key] for key in (
+                  "labelFunction", "colorFunction", "tooltipFunction")))
 
         alert_cfg = main_dash["configuration"]["widgets"]["active_alerts"]["config"]
         alert_key = alert_cfg["alarmSource"]["dataKeys"][0]
@@ -462,9 +469,9 @@ def main() -> int:
             },
         }
         gauge_titles = {
-            "ph_gauge": "pH — Dhunche (Node 01)",
-            "turbidity_gauge": "Turbidity — Dhunche (Node 01)",
-            "tds_gauge": "TDS — Dhunche (Node 01)",
+            "ph_gauge": "pH — selected node",
+            "turbidity_gauge": "Turbidity — selected node",
+            "tds_gauge": "TDS — selected node",
         }
         gauges = {wid: main_dash["configuration"]["widgets"][wid]
                   for wid in gauge_specs}
@@ -513,7 +520,7 @@ def main() -> int:
                   and w["config"]["datasources"][0]["type"] == "entity"
                   for wid, spec in gauge_specs.items()
                   for w in [gauges[wid]]))
-        check("gauges keep human-readable location titles",
+        check("gauges identify the selected node rather than a pinned location",
               {wid: w["config"]["title"] for wid, w in gauges.items()}
               == gauge_titles)
         check("active alerts carry a widget timewindow",
@@ -522,16 +529,89 @@ def main() -> int:
             (Path(__file__).parent / "thingsboard" / "jalsanket_dashboard.json").read_text())
         import_gauges = {wid: import_artifact["configuration"]["widgets"][wid]
                          for wid in gauge_specs}
-        check("all three gauges are pinned to Node-01 in the import artifact",
+        check("all three gauges resolve the selected node in the import artifact",
               all(w["typeFullFqn"] == "system.digital_gauges.gauge_justgage"
-                  and w["config"]["datasources"][0].get("entityId")
-                  == "737cbce0-e44f-11f1-8c2a-39d8a38c3af6"
-                  and "entityAliasId" not in w["config"]["datasources"][0]
+                  and w["config"]["datasources"][0]["entityAliasId"]
+                  == "selectedNode"
+                  and "entityId" not in w["config"]["datasources"][0]
                   for w in import_gauges.values()))
         import_chart = import_artifact["configuration"]["widgets"]["turbidity_series"]
-        check("import artifact chart legends use location names",
-              [ds["name"] for ds in import_chart["config"]["datasources"]]
-              == ["Dhunche", "Syafrubesi", "Rasuwagadhi"])
+        chart_sources = import_chart["config"]["datasources"]
+        chart_names = [ds.get("name") for ds in chart_sources]
+        check("import artifact chart legends use location names or fleet alias labels",
+              chart_names == ["Dhunche", "Syafrubesi", "Rasuwagadhi"]
+              or (all(ds.get("entityAliasId") == "fleet" for ds in chart_sources)
+                  and all("${deviceName}" in key.get("label", "")
+                          for ds in chart_sources for key in ds["dataKeys"])))
+        import_alias = import_artifact["configuration"]["entityAliases"]["fleet"]
+        fleet_filter = import_alias["filter"]
+        name_filter = fleet_filter.get("entityNameFilter", "").replace("\\", "")
+        fleet_matches = (
+            fleet_filter.get("type") == "entityList"
+            and len(fleet_filter.get("entityList", [])) == 3
+            and all(isinstance(item, str) and item
+                    for item in fleet_filter["entityList"])
+        ) or (
+            fleet_filter.get("type") == "entityName"
+            and all(spec.device_name in name_filter
+                    for spec in DEFAULT_NODE_SPECS)
+        )
+        check("import artifact preserves the live fleet alias",
+              import_alias["id"] == "8ebfa76f-118a-c3c9-3670-92d61b84c911"
+              and import_alias["alias"] == "JalSanket Fleet"
+              and fleet_matches
+              and fleet_filter.get("resolveMultiple") is True)
+        import_widgets = import_artifact["configuration"]["widgets"]
+        selected_alias = import_artifact["configuration"]["entityAliases"]["selectedNode"]
+        default_entity = selected_alias["filter"].get("defaultStateEntity")
+        default_ok = (
+            default_entity is None
+            or (isinstance(default_entity, dict)
+                and default_entity.get("entityType") == "DEVICE"
+                and bool(default_entity.get("id")))
+        )
+        check("selected-node alias is a single state entity with a safe default",
+              selected_alias["id"] == "f2954aa6-d84f-5034-9523-cffd20a853e4"
+              and selected_alias["filter"]["type"] == "stateEntity"
+              and selected_alias["filter"]["resolveMultiple"] is False
+              and selected_alias["filter"]["stateEntityParamName"] == "selectedNode"
+              and default_ok)
+        selector = import_widgets["node_selector"]
+        selector_settings = selector["config"]["settings"]
+        selector_text = selector_settings["html"] + selector_settings["js"]
+        check("node dropdown is an Angular HTML Container for the three devices",
+              selector["typeFullFqn"] == "system.html_container"
+              and selector_settings["type"] == "ANGULAR"
+              and all(spec.device_name in selector_text
+                      for spec in DEFAULT_NODE_SPECS)
+              and "selectNode($event.target.value)" in selector_settings["html"])
+        check("node dropdown writes the state entity used by the gauges",
+              "stateController.updateState(null, params, false)" in selector_settings["js"]
+              and "selectedNode:" in selector_settings["js"]
+              and "entityId: node.entityId" in selector_settings["js"])
+        check("node dropdown restores the selected node after a page reload",
+              "new URLSearchParams(location.search).get('state')"
+              in selector_settings["js"]
+              and "states[0].params.selectedNode" in selector_settings["js"]
+              and "select.value = this.selected" in selector_settings["js"]
+              and '[selected]="node.id === selected"' in selector_settings["html"])
+        import_text = json.dumps(import_artifact)
+        check("import artifact contains no incident panel or red-banner tokens",
+              all(token not in import_text for token in (
+                  "Water Safety Incident", "js-incident", "js-system-incident",
+                  "CRITICAL ALERT", "INCIDENT ·", "STALE", "UNCONFIRMED")))
+        check("alerts keep their detected-time cell and map keeps all telemetry keys",
+              "(Detected " in import_widgets["active_alerts"]["config"][
+                  "alarmSource"]["dataKeys"][0]["settings"]["cellContentFunction"]
+              and {"latitude", "longitude", "safetyStatus", "active", "flow_lpm",
+                   "ph", "turbidity_ntu", "tds_ppm"} <= {
+                  k["name"] for k in import_widgets["node_map"]["config"][
+                      "datasources"][0]["dataKeys"]})
+        check("detail header does not reference the removed incident banner",
+              "banner" not in import_widgets["measurements_header"]["config"][
+                  "settings"]["markdownTextPattern"].lower()
+              and "incident" not in import_widgets["measurements_header"][
+                  "config"]["settings"]["markdownTextPattern"].lower())
         main_navs = [w for w in main_dash["configuration"]["widgets"].values()
                      if w["typeFullFqn"] == "system.action_button"]
         demo_navs = [w for w in demo_widgets.values()

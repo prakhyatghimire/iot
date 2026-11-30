@@ -4,8 +4,10 @@
 regression suite. ``build_cloud_dashboard()`` emits the ThingsBoard Cloud
 dashboard with a demonstration information hierarchy: owner → area → water
 source → JalSanket node → measurements/alarms. Both answer the same question:
-"Which water source is unsafe right now?" Every Cloud widget is bound to the
-existing fleet alias and reads existing telemetry/attributes only.
+"Which water source is unsafe right now?" Cloud widgets read existing
+telemetry/attributes only: the fleet view uses the existing fleet alias, while
+the three current-reading gauges use a single-entity alias driven by the node
+dropdown.
 """
 
 from __future__ import annotations
@@ -17,15 +19,10 @@ from typing import Optional
 
 from .alarm_rules import device_profile_alarm_config, rule_chain_document
 from .alarms import (
-    GROSS_CONTAMINATION_CLEAR,
     GROSS_CONTAMINATION_TRIGGER,
-    HIGH_TDS_CLEAR,
     HIGH_TDS_TRIGGER,
-    HIGH_TURBIDITY_CLEAR,
     HIGH_TURBIDITY_TRIGGER,
-    PH_HIGH_CLEAR,
     PH_HIGH_TRIGGER,
-    PH_LOW_CLEAR,
     PH_LOW_TRIGGER,
 )
 from .fleet import DEFAULT_NODE_SPECS, FleetConfig
@@ -34,6 +31,13 @@ from .provisioning import TELEMETRY_KEYS, device_document
 DASHBOARD_TITLE = "JalSanket Water Safety — Rasuwa Monitoring Area"
 DEMO_CONTROLS_TITLE = "JalSanket - Demo Controls"
 FLEET_ALIAS = "fleet"
+# The Cloud alias key stays ``fleet`` because datasources reference that key,
+# but the alias object must keep the live UUID so imports do not recreate it.
+FLEET_ALIAS_ID = "8ebfa76f-118a-c3c9-3670-92d61b84c911"
+# A second, single-entity alias drives only the three current-reading gauges.
+# The fleet alias and every non-gauge widget keep their existing datasources.
+SELECTED_NODE_ALIAS = "selectedNode"
+SELECTED_NODE_ALIAS_ID = "f2954aa6-d84f-5034-9523-cffd20a853e4"
 
 # Demonstration-only organizational model. These strings describe the intended
 # information hierarchy; they do not claim real municipal ownership or a real
@@ -205,29 +209,11 @@ RPC_BUTTON_COMMANDS: tuple[tuple[str, str, str, str], ...] = (
 # Consistent action colors across all three nodes in the demo-controls dashboard.
 RPC_BUTTON_COLORS: tuple[str, ...] = ("#d32f2f", "#f57c00", "#1976d2", "#616161")
 
-# Incident Mode is presentation-only. It reads the same device attributes and
-# telemetry keys as the existing status cards and uses the existing alarm
-# thresholds, including their clear bands, solely to explain which measurements
-# are outside their safe range. It never creates, clears, acknowledges or
-# redefines a ThingsBoard alarm.
-INCIDENT_THRESHOLDS = {
-    "phLow": PH_LOW_TRIGGER,
-    "phHigh": PH_HIGH_TRIGGER,
-    "phLowClear": PH_LOW_CLEAR,
-    "phHighClear": PH_HIGH_CLEAR,
-    "turbidityWarning": HIGH_TURBIDITY_TRIGGER,
-    "turbidityClear": HIGH_TURBIDITY_CLEAR,
-    "turbidityCritical": GROSS_CONTAMINATION_TRIGGER,
-    "grossClear": GROSS_CONTAMINATION_CLEAR,
-    "tdsCritical": HIGH_TDS_TRIGGER,
-    "tdsClear": HIGH_TDS_CLEAR,
-}
-INCIDENT_THRESHOLDS_JS = "const T = " + json.dumps(INCIDENT_THRESHOLDS) + ";\n"
-
 CLOUD_WIDGET_FQNS: dict[str, tuple[str, str]] = {
     "system_status": ("cards.markdown_card", "latest"),
     "node_status": ("cards.markdown_card", "latest"),
     "measurements_header": ("cards.markdown_card", "latest"),
+    "node_selector": ("html_container", "static"),
     "ph_gauge": ("digital_gauges.gauge_justgage", "latest"),
     "turbidity_gauge": ("digital_gauges.gauge_justgage", "latest"),
     "tds_gauge": ("digital_gauges.gauge_justgage", "latest"),
@@ -242,9 +228,8 @@ CLOUD_WIDGET_FQNS: dict[str, tuple[str, str]] = {
 # A markdown card receives one row per resolved fleet device. ThingsBoard
 # exposes each value under its configured label ("Connectivity", "Water
 # status", ...), not the raw attribute name, so the helper below accepts both.
-# Status labels are derived from existing safetyStatus, active and measurement
-# values. A stale safetyStatus is never promoted to an incident without current
-# measurements that still fall inside the existing alarm hysteresis band.
+# Status labels are derived from existing safetyStatus + active values, never
+# from invented readings or alarm records.
 _STATUS_COMMON_JS = r"""
 const places = {"JalSanket-Node-01": "Dhunche", "JalSanket-Node-02": "Syafrubesi", "JalSanket-Node-03": "Rasuwagadhi"};
 const nodes = {"Dhunche": "JalSanket Node 01", "Syafrubesi": "JalSanket Node 02", "Rasuwagadhi": "JalSanket Node 03"};
@@ -252,171 +237,40 @@ const order = ["Dhunche", "Syafrubesi", "Rasuwagadhi"];
 const val = function (d, label, name) {
   return d[label] !== undefined ? d[label] : d[name];
 };
-const numberOrNull = function (v) {
-  const n = Number(v);
-  return isFinite(n) ? n : null;
-};
-const evidenceFor = function (ph, turbidity, tds, flow) {
-  return {
-    gross: turbidity !== null && turbidity > T.grossClear,
-    tdsHigh: tds !== null && tds > T.tdsClear,
-    phBad: ph !== null && (ph < T.phLowClear || ph > T.phHighClear),
-    warningTurbidity: turbidity !== null && turbidity > T.turbidityClear,
-    interrupted: flow === 0
-  };
-};
-const statusFor = function (active, safety, evidence) {
-  if (!active) return "OFFLINE";
-  const critical = evidence.gross || evidence.tdsHigh || evidence.phBad || evidence.interrupted;
-  if (safety === "UNSAFE" || safety === "CRITICAL") {
-    return critical ? "CRITICAL" : "STALE";
-  }
-  if (safety === "WARNING") {
-    if (critical) return "CRITICAL";
-    return evidence.warningTurbidity ? "WARNING" : "STALE";
-  }
-  return "SAFE";
-};
 const rows = data.map(function (d) {
   const location = places[val(d, "Location", "deviceName") || d.entityName] || d.entityName || "Unknown location";
   const rawActive = val(d, "Connectivity", "active");
   const active = rawActive === true || String(rawActive).toLowerCase() === "true";
   const safety = String(val(d, "Water status", "safetyStatus") || "").toUpperCase();
-  const ph = numberOrNull(val(d, "pH reading", "ph"));
-  const turbidity = numberOrNull(val(d, "Turbidity reading", "turbidity_ntu"));
-  const tds = numberOrNull(val(d, "TDS reading", "tds_ppm"));
-  const flow = numberOrNull(val(d, "Flow", "flow_lpm"));
-  const evidence = evidenceFor(ph, turbidity, tds, flow);
+  let status = "OFFLINE";
+  if (active) {
+    if (safety === "UNSAFE") status = "CRITICAL";
+    else if (safety === "WARNING") status = "WARNING";
+    else status = "SAFE";
+  }
   return {location: location, node: nodes[location] || "JalSanket node",
-          status: statusFor(active, safety, evidence), safety: safety, active: active,
-          ph: ph, turbidity: turbidity, tds: tds, flow: flow, evidence: evidence};
+          status: status, safety: safety, active: active,
+          flow: val(d, "Flow", "flow_lpm")};
 }).sort(function (a, b) { return order.indexOf(a.location) - order.indexOf(b.location); });
 const count = function (s) { return rows.filter(function (r) { return r.status === s; }).length; };
 const critical = rows.filter(function (r) { return r.status === "CRITICAL"; });
 const warning = rows.filter(function (r) { return r.status === "WARNING"; });
-const stale = rows.filter(function (r) { return r.status === "STALE"; });
 const offline = rows.filter(function (r) { return r.status === "OFFLINE"; });
 const clsFor = function (s) {
   if (s === "CRITICAL") return "crit";
   if (s === "WARNING") return "warn";
   if (s === "OFFLINE") return "off";
-  if (s === "STALE") return "stale";
   return "safe";
 };
 """
 
-_INCIDENT_STATUS_JS_BODY = r"""
-const incidentRows = rows.map(function (r) {
-  return {
-    location: r.location, node: r.node, status: r.status, safety: r.safety,
-    active: r.active, flow: r.flow, ph: r.ph, turbidity: r.turbidity,
-    tds: r.tds, evidence: r.evidence
-  };
-});
-const serious = incidentRows.filter(function (r) {
-  return r.status === "CRITICAL" || r.status === "OFFLINE";
-});
-let incidentHtml = "";
-if (serious.length) {
-  const primary = serious[0];
-  const flowNumber = Number(primary.flow);
-  const flowText = isFinite(flowNumber) ? flowNumber.toFixed(1) + " L/min" : "no reading";
-  const offline = primary.status === "OFFLINE";
-  const interrupted = !offline && primary.active && flowNumber === 0;
-  const severity = offline ? "CRITICAL" : interrupted ? "MAJOR" : "CRITICAL";
-  const title = offline ? "NODE INACTIVE WATER SAFETY INCIDENT" :
-    severity + " WATER SAFETY INCIDENT";
-  const concerns = [];
-  if (offline) {
-    concerns.push("No recent data from the node");
-  } else {
-    const evidence = primary.evidence || {};
-    if (evidence.gross) concerns.push("severe turbidity");
-    else if (evidence.warningTurbidity) concerns.push("high turbidity");
-    if (evidence.tdsHigh) concerns.push("high dissolved solids");
-    if (evidence.phBad) concerns.push("pH outside safe range");
-    if (evidence.interrupted) concerns.push("water supply interrupted");
-  }
-  const primaryConcern = concerns.length ? concerns[0] : "unsafe water status reported";
-  const explanation = offline
-    ? "No recent data is available from this node; water-quality values cannot be confirmed."
-    : concerns.length > 1
-      ? "Multiple water-quality thresholds are currently exceeded. Observed: " +
-        concerns.join(", ") + "."
-      : "Primary concern: " + primaryConcern + ".";
-  const others = incidentRows.filter(function (r) {
-    return r.location !== primary.location;
-  }).map(function (r) {
-    return r.location + " — " + r.status;
-  }).join(" · ");
-  const measurement = function (label, value, unit, state, digits) {
-    const n = Number(value);
-    const shown = isFinite(n) ? n.toFixed(digits) : "No reading";
-    const cls = state === "CRITICAL" ? "crit" :
-      state === "WARNING" || state === "ALARM BAND" ? "warn" :
-      state === "SAFE" || state === "INTERRUPTED" ? "safe" : "off";
-    return '<span class="js-incident-measure ' + cls + '">' + label + " " + shown +
-      (unit ? " " + unit : "") + " · " + state + "</span>";
-  };
-  const bandState = function (value, highTrigger, clearThreshold, lowTrigger, lowClear) {
-    const n = Number(value);
-    if (!isFinite(n)) return "NO READING";
-    if (lowTrigger !== undefined) {
-      if (n < lowTrigger || n > highTrigger) return "CRITICAL";
-      if (n < lowClear || n > clearThreshold) return "ALARM BAND";
-      return "SAFE";
-    }
-    if (n > highTrigger) return "CRITICAL";
-    if (n > clearThreshold) return "ALARM BAND";
-    return "SAFE";
-  };
-  const readings = offline
-    ? '<span class="js-incident-measure off">No current readings while the node has no recent data</span>'
-    : measurement("Turbidity", primary.turbidity, "NTU",
-                  bandState(primary.turbidity, T.turbidityCritical, T.grossClear), 1) +
-      measurement("TDS", primary.tds, "ppm",
-                  bandState(primary.tds, T.tdsCritical, T.tdsClear), 1) +
-      measurement("pH", primary.ph, "",
-                  bandState(primary.ph, T.phHigh, T.phHighClear, T.phLow, T.phLowClear), 2) +
-      measurement("Flow", primary.flow, "L/min",
-                  interrupted ? "INTERRUPTED" : "SAFE", 1);
-  let situation = "Current values use the existing safe ranges shown by the gauges.";
-  if (offline) {
-    situation = "The node has no recent data. Check connectivity before relying on water-quality values.";
-  } else if (interrupted) {
-    situation = "Water supply is interrupted at this source; the node is connected. This is not a connection loss.";
-  }
-  let scenarioNote = "";
-  const evidence = primary.evidence || {};
-  if (!offline && (evidence.gross || evidence.warningTurbidity) &&
-      (evidence.tdsHigh || evidence.phBad)) {
-    scenarioNote = '<div class="js-incident-note">Simulated scenario note: this pattern is ' +
-      'consistent with the scripted contamination demonstration. It does not identify a physical cause.</div>';
-  }
-  incidentHtml = '<div class="js-critical-alert js-incident" role="alert">' +
-    '<div class="js-incident-kicker"><span class="js-critical-alert-title">CRITICAL ALERT</span> · ' +
-    title + '</div>' +
-    '<div class="js-incident-place">' + primary.location + ' Water Source · ' +
-    primary.node + '</div>' +
-    '<div class="js-incident-meta">' + severity + ' · CURRENT DASHBOARD TELEMETRY' +
-    ' · detection time is shown in ACTIVE ALERTS below when an alarm is present</div>' +
-    '<div class="js-incident-summary"><b>What happened:</b> ' + explanation + '</div>' +
-    '<div class="js-incident-readings">' + readings + '</div>' +
-    '<div class="js-incident-summary"><b>Current flow:</b> ' + flowText +
-    ' · <b>Node:</b> ' + (primary.active ? "connected" : "no recent data") + '</div>' +
-    '<div class="js-incident-note">' + situation + '</div>' +
-    '<div class="js-incident-others"><b>Other sources:</b> ' + others + '</div>' +
-    '<div class="js-incident-note">Progression: the trend charts below show actual measurement ' +
-    'history. No timestamps or values are invented.</div>' + scenarioNote +
-    '</div>';
-}
-
-let cls = "safe", level = "SAFE", headline = "No active water-safety incident";
+SYSTEM_STATUS_JS = _STATUS_COMMON_JS + r"""
+let cls = "safe", level = "SAFE", headline = "All monitored locations normal";
 let detail = "No active warning or critical condition is reported.";
 if (critical.length) {
   cls = "crit"; level = "CRITICAL"; headline = "Immediate attention required";
   detail = critical.map(function (r) { return r.location; }).join(", ") +
-    " has an unsafe water status. Incident details are shown in the fixed banner.";
+    " has an unsafe water status. Review the active alert below.";
 } else if (warning.length) {
   cls = "warn"; level = "WARNING"; headline = "Attention required";
   detail = warning.map(function (r) { return r.location; }).join(", ") +
@@ -428,60 +282,27 @@ if (critical.length) {
   cls = "warn"; level = "ATTENTION"; headline = offline.length + " monitoring location(s) offline";
   detail = offline.map(function (r) { return r.location; }).join(", ") +
     " has no recent data. The remaining locations report normal water status.";
-} else if (stale.length) {
-  cls = "warn"; level = "ATTENTION"; headline = "No active water-safety incident";
-  detail = stale.map(function (r) { return r.location; }).join(", ") +
-    " has a stored water status that current readings do not confirm. It is not shown as an incident.";
 }
 const summary = rows.length + " monitoring locations · " + count("SAFE") + " safe · " +
   count("WARNING") + " warning · " + count("CRITICAL") + " critical · " +
-  count("STALE") + " unconfirmed · " + count("OFFLINE") + " offline";
-const scopeKey = "__jalsanketIncidentScopeDismissed";
-const scopeStore = typeof localStorage !== "undefined" ? localStorage : {
-  getItem: function () { return null; },
-  setItem: function () {},
-  removeItem: function () {}
-};
-const scopeSignature = serious.length
-  ? serious.map(function (r) { return r.location + ":" + r.status; }).sort().join("|")
-  : "";
-if (!serious.length) scopeStore.removeItem(scopeKey);
-const scopeDismissed = !!scopeSignature && scopeStore.getItem(scopeKey) === scopeSignature;
-let scopeHtml = "";
-if (serious.length && !scopeDismissed) {
-  const scopeText = serious.length > 1
-    ? "Incident scope: multiple locations affected"
-    : "Incident scope: isolated to " + serious[0].location;
-  const closeAttr = "localStorage.setItem('" + scopeKey + "','" + scopeSignature + "');" +
-    "var e=this.closest('.js-system-scope');if(e)e.style.display='none'";
-  scopeHtml = '<div class="js-system-scope crit js-incident-scope">' +
-    '<span>' + scopeText + '</span>' +
-    '<button type="button" class="js-scope-close" aria-label="Close incident scope" ' +
-    'title="Close incident scope" onclick="' + closeAttr + '">×</button>' +
-    '</div>';
-}
-if (serious.length) {
-  return '<div class="js-system-incident">' + incidentHtml + scopeHtml + '</div>';
-}
+  count("OFFLINE") + " offline";
 return '<div class="js-system ' + cls + '">' +
   '<div class="js-system-context">Municipal Water Monitoring Authority · demonstration hierarchy</div>' +
   '<div class="js-system-area">Rasuwa Monitoring Area</div>' +
+  '<div class="js-system-level">SYSTEM STATUS: ' + level + '</div>' +
   '<div class="js-system-headline">' + headline + '</div>' +
   '<div class="js-system-detail">' + detail + '</div>' +
   '<div class="js-system-summary">' + summary + '</div>' +
   '</div>';
 """
 
-SYSTEM_STATUS_JS = INCIDENT_THRESHOLDS_JS + _STATUS_COMMON_JS + _INCIDENT_STATUS_JS_BODY
-
-NODE_STATUS_JS = INCIDENT_THRESHOLDS_JS + _STATUS_COMMON_JS + r"""
+NODE_STATUS_JS = _STATUS_COMMON_JS + r"""
 const cards = rows.map(function (r) {
-  const overall = r.status === "STALE" ? "UNCONFIRMED" :
-    r.status === "OFFLINE" ? "OFFLINE" : (r.safety || "UNKNOWN");
+  const overall = r.status === "OFFLINE" ? "OFFLINE" :
+    (r.safety || "UNKNOWN");
   const alarm = r.status === "CRITICAL" ? "Critical — see alert below" :
     r.status === "WARNING" ? "Warning — see alert below" :
-    r.status === "OFFLINE" ? "Not available while offline" :
-    r.status === "STALE" ? "Not confirmed by current readings" : "None";
+    r.status === "OFFLINE" ? "Not available while offline" : "None";
   const flowNumber = Number(r.flow);
   let flow;
   if (!r.active) {
@@ -510,56 +331,29 @@ return '<div class="js-node-grid">' + cards + '</div>';
 
 SYSTEM_STATUS_CSS = r"""
 .js-system{padding:10px 16px;border-radius:6px;border-left:8px solid #2e7d32;background:#e8f5e9;color:#1b5e20;height:100%;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;}
-.js-system.crit{border-left-color:#b71c1c;background:#c62828;color:#fff;}
+.js-system.crit{border-left-color:#c62828;background:#ffebee;color:#b71c1c;}
 .js-system.warn{border-left-color:#ef6c00;background:#fff3e0;color:#e65100;}
 .js-system.off{border-left-color:#607d8b;background:#eceff1;color:#37474f;}
-.js-system.stale{border-left-color:#ef6c00;background:#fff8e1;color:#8d4e00;}
 .js-system-context{font-size:11px;font-weight:600;letter-spacing:.2px;opacity:.85;}
 .js-system-area{font-size:13px;font-weight:700;margin-top:1px;}
 .js-system-level{font-size:19px;font-weight:700;letter-spacing:.3px;margin-top:2px;}
 .js-system-headline{font-size:14px;font-weight:600;margin-top:1px;}
 .js-system-detail{font-size:12px;margin-top:2px;}
-.js-system-scope{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:700;margin-top:3px;padding:2px 6px;border-radius:3px;background:#e8f5e9;color:#1b5e20;border-left:4px solid #2e7d32;}
-.js-system.crit .js-system-scope,.js-system-scope.crit{background:rgba(255,255,255,.18);color:#fff;border-left-color:#fff;}
-.js-system.warn .js-system-scope{background:#ffe0b2;color:#e65100;border-left-color:#ef6c00;}
-.js-system.off .js-system-scope{background:#cfd8dc;color:#37474f;border-left-color:#607d8b;}
-.js-scope-close{flex:none;border:0;background:transparent;color:inherit;font-size:16px;line-height:1;font-weight:700;padding:0 2px;cursor:pointer;}
-.js-scope-close:hover,.js-scope-close:focus{background:rgba(255,255,255,.22);border-radius:3px;outline:none;}
 .js-system-summary{font-size:11px;opacity:.85;margin-top:3px;}
-.js-system-incident{height:100%;box-sizing:border-box;overflow:auto;border-radius:6px;border-left:8px solid #b71c1c;background:#b71c1c;}
-.js-system-incident .js-critical-alert{position:static;top:auto;right:auto;left:auto;transform:none;max-width:none;height:100%;box-sizing:border-box;overflow:auto;margin:0;padding:10px 14px;border:0;border-radius:0;background:#b71c1c;color:#fff;font-size:13px;line-height:1.35;pointer-events:auto;box-shadow:none;animation:none;}
-.js-critical-alert-title{font-weight:800;letter-spacing:.4px;}
-.js-incident-kicker{font-size:17px;font-weight:800;letter-spacing:.5px;line-height:1.2;}
-.js-incident-place{font-size:16px;font-weight:700;margin-top:3px;}
-.js-incident-meta{font-size:12px;margin-top:2px;opacity:.95;}
-.js-incident-summary{font-size:13px;line-height:1.35;margin-top:7px;}
-.js-incident-readings{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px;}
-.js-incident-measure{display:inline-block;padding:4px 7px;border-radius:4px;background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.38);font-size:12px;font-weight:600;white-space:nowrap;}
-.js-incident-measure.crit{background:#7f0000;border-color:#ffcdd2;}
-.js-incident-measure.warn{background:#e65100;border-color:#ffe0b2;}
-.js-incident-measure.off{background:#37474f;border-color:#b0bec5;}
-.js-incident-others{font-size:12px;margin-top:7px;font-weight:600;}
-.js-incident-note{font-size:11px;line-height:1.35;margin-top:5px;opacity:.9;}
-@keyframes jsCriticalPulse{0%,100%{opacity:1}50%{opacity:.82}}
 """
 
 NODE_STATUS_CSS = r"""
 .js-node-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:8px;box-sizing:border-box;}
 .js-node{border:1px solid #d9dee3;border-left:6px solid #2e7d32;border-radius:5px;background:#fff;padding:8px 10px;min-width:0;}
-.js-node.crit{border:1px solid #b71c1c;border-left:6px solid #b71c1c;background:#c62828;color:#fff;}
-.js-node.crit .js-node-name,.js-node.crit .js-node-row,.js-node.crit .js-node-row b{color:#fff;}
-.js-node.crit .js-node-row{border-top-color:rgba(255,255,255,.35);}
-.js-node.crit .js-node-status{background:#b71c1c;color:#fff;border:1px solid #fff;}
+.js-node.crit{border-left-color:#c62828;background:#fff6f6;}
 .js-node.warn{border-left-color:#ef6c00;background:#fffaf2;}
 .js-node.off{border-left-color:#607d8b;background:#f7f9fa;}
-.js-node.stale{border-left-color:#ef6c00;background:#fffdf6;}
-.js-node-status.stale{background:#fff8e1;color:#8d4e00;}
 .js-node-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:4px;}
 .js-node-name{font-size:15px;font-weight:700;color:#263238;line-height:1.2;}
 .js-node-sub{font-size:10px;color:#607d8b;line-height:1.2;margin-top:1px;}
-.js-node.crit .js-node-name,.js-node.crit .js-node-sub{color:#fff;}
 .js-node-status{font-size:11px;font-weight:700;padding:3px 7px;border-radius:10px;background:#e8f5e9;color:#1b5e20;white-space:nowrap;}
 .js-node-status.warn{background:#fff3e0;color:#e65100;}
+.js-node-status.crit{background:#ffebee;color:#b71c1c;}
 .js-node-status.off{background:#eceff1;color:#37474f;}
 .js-node-row{display:grid;grid-template-columns:minmax(110px,42%) minmax(0,1fr);column-gap:8px;font-size:12px;line-height:1.55;color:#546e7a;border-top:1px solid #eef1f3;padding-top:3px;}
 .js-node-row span,.js-node-row b{min-width:0;}
@@ -609,66 +403,41 @@ return '<div style="' + style + 'padding:6px 8px;border-radius:4px;min-width:280
   '<small style="color:#78909c;">(Detected ' + time + ')</small></div>';
 """
 
-# Map functions use the same existing attributes and measurement values. The
-# status word is part of every marker label so severity is never communicated
-# by colour alone. The same freshness guard prevents a stale safetyStatus from
-# marking a safe source as an incident.
-MAP_COMMON_JS = INCIDENT_THRESHOLDS_JS + r"""
-var mapNumber = function (v) {
-  var n = Number(v);
-  return isFinite(n) ? n : null;
-};
-var mapStatus = function (d) {
-  var rawActive = d["active"];
-  var active = rawActive === true || String(rawActive).toLowerCase() === "true";
-  var safety = String(d["safetyStatus"] || "").toUpperCase();
-  if (!active) return "OFFLINE";
-  var ph = mapNumber(d["ph"]);
-  var turbidity = mapNumber(d["turbidity_ntu"]);
-  var tds = mapNumber(d["tds_ppm"]);
-  var flow = mapNumber(d["flow_lpm"]);
-  var critical = (turbidity !== null && turbidity > T.grossClear) ||
-    (tds !== null && tds > T.tdsClear) ||
-    (ph !== null && (ph < T.phLowClear || ph > T.phHighClear)) || flow === 0;
-  if (safety === "UNSAFE" || safety === "CRITICAL") {
-    return critical ? "CRITICAL" : "STALE";
-  }
-  if (safety === "WARNING") {
-    if (critical) return "CRITICAL";
-    return turbidity !== null && turbidity > T.turbidityClear ? "WARNING" : "STALE";
-  }
-  return "SAFE";
-};
-"""
-
-MAP_LABEL_FUNCTION = MAP_COMMON_JS + r"""
-var d = dsData[dsIndex];
-var name = d["entityName"] || d["deviceName"] || "";
+# Map functions use the same existing attributes. The status word is part of
+# every marker label so severity is never communicated by colour alone.
+MAP_LABEL_FUNCTION = r"""
+var name = dsData[dsIndex]["entityName"] || dsData[dsIndex]["deviceName"] || "";
 var places = {"JalSanket-Node-01": "Dhunche", "JalSanket-Node-02": "Syafrubesi", "JalSanket-Node-03": "Rasuwagadhi"};
-var status = mapStatus(d);
-var incident = status === "CRITICAL" || status === "OFFLINE" ? "INCIDENT · " : "";
-return incident + (places[name] || name) + " — " + status;
+var rawActive = dsData[dsIndex]["active"];
+var active = rawActive === true || String(rawActive).toLowerCase() === "true";
+var safety = String(dsData[dsIndex]["safetyStatus"] || "").toUpperCase();
+var status = !active ? "OFFLINE" : safety === "UNSAFE" ? "CRITICAL" : safety === "WARNING" ? "WARNING" : "SAFE";
+return (places[name] || name) + " — " + status;
 """
 
-MAP_COLOR_FUNCTION = MAP_COMMON_JS + r"""
-var status = mapStatus(dsData[dsIndex]);
-if (status === "OFFLINE") return "#607d8b";
-if (status === "CRITICAL") return "#c62828";
-if (status === "WARNING" || status === "STALE") return "#ef6c00";
+MAP_COLOR_FUNCTION = r"""
+var rawActive = dsData[dsIndex]["active"];
+var active = rawActive === true || String(rawActive).toLowerCase() === "true";
+var safety = String(dsData[dsIndex]["safetyStatus"] || "").toUpperCase();
+if (!active) return "#607d8b";
+if (safety === "UNSAFE") return "#c62828";
+if (safety === "WARNING") return "#ef6c00";
 return "#2e7d32";
 """
 
-MAP_TOOLTIP_FUNCTION = MAP_COMMON_JS + r"""
+MAP_TOOLTIP_FUNCTION = r"""
 var d = dsData[dsIndex];
 var name = d["entityName"] || d["deviceName"] || "";
 var places = {"JalSanket-Node-01": "Dhunche", "JalSanket-Node-02": "Syafrubesi", "JalSanket-Node-03": "Rasuwagadhi"};
 var nodes = {"Dhunche": "JalSanket Node 01", "Syafrubesi": "JalSanket Node 02", "Rasuwagadhi": "JalSanket Node 03"};
-var status = mapStatus(d);
+var rawActive = d["active"];
+var active = rawActive === true || String(rawActive).toLowerCase() === "true";
+var safety = String(d["safetyStatus"] || "").toUpperCase();
+var status = !active ? "OFFLINE" : safety === "UNSAFE" ? "CRITICAL" : safety === "WARNING" ? "WARNING" : "SAFE";
 var place = places[name] || name;
 var lat = Number(d["latitude"]), lng = Number(d["longitude"]);
 return "<b>" + place + "</b><br/>Rasuwa Monitoring Area · water source" +
   "<br/>JalSanket node: " + (nodes[place] || name) + "<br/>Status: " + status +
-  "<br/>Affected source: " + (status === "CRITICAL" || status === "OFFLINE" ? "Yes" : "No") +
   "<br/>Location: " + (isFinite(lat) ? lat.toFixed(4) : "n/a") + ", " +
   (isFinite(lng) ? lng.toFixed(4) : "n/a");
 """
@@ -807,6 +576,18 @@ def _cloud_device_datasource(device_id: Optional[str], keys: list[dict]) -> list
     return [ds]
 
 
+def _cloud_state_datasource(alias_key: str, keys: list[dict]) -> list[dict]:
+    """Single-entity datasource resolved from the dashboard state parameter."""
+    return [{
+        "type": "entity",
+        "name": "",
+        "entityAliasId": alias_key,
+        "filterId": None,
+        "dataKeys": keys,
+        "alarmFilterConfig": {"statusList": ["ACTIVE"]},
+    }]
+
+
 def _cloud_markdown_config(title: str, keys: list[dict], *,
                            javascript: Optional[str] = None,
                            markdown: str = "", css: str = "",
@@ -845,8 +626,8 @@ def _cloud_gauge_config(title: str, key_name: str, label: str, unit: str,
                         decimals: int, minimum: float, maximum: float,
                         ticks: tuple[float, ...], safe_range: str,
                         bands: tuple[tuple[float, Optional[float], str], ...],
-                        device_id: Optional[str]) -> dict:
-    """Build a real gauge with threshold colours, ticks and a live value."""
+                        alias_key: str) -> dict:
+    """Build a real gauge bound to the node selected in the dashboard state."""
     key = _cloud_key(key_name, "timeseries", label, GAUGE_SAFE_COLOR, decimals)
     key["units"] = unit
     key["settings"] = {"units": unit, "decimals": decimals}
@@ -900,7 +681,7 @@ def _cloud_gauge_config(title: str, key_name: str, label: str, unit: str,
                       "weight": "500", "color": "#546e7a"},
     }
     return {
-        "datasources": _cloud_device_datasource(device_id, [key]),
+        "datasources": _cloud_state_datasource(alias_key, [key]),
         "settings": settings,
         "showTitle": True,
         "title": title,
@@ -933,13 +714,120 @@ def _cloud_location_datasources(device_ids: Optional[list[str]],
     )])
 
 
+def _node_selector_config(nodes: list, device_ids: list[str]) -> dict:
+    """Angular HTML Container: a node dropdown for the current-reading gauges."""
+    ids = list(device_ids) + [None] * max(0, len(nodes) - len(device_ids))
+    options = []
+    for node, device_id in zip(nodes, ids):
+        location = NODE_LOCATIONS.get(node.node_id, node.device_name)
+        label = f"{location} · {node.device_name}"
+        options.append({
+            "id": device_id,
+            "label": label,
+            "entityId": {"entityType": "DEVICE", "id": device_id},
+            "entityName": label,
+        })
+    nodes_json = json.dumps(options, ensure_ascii=False)
+    javascript = f"""this.nodes = {nodes_json};
+this.selected = (() => {{
+  // State params are not always ready when the widget script runs, so read the
+  // dashboard URL first; a user who reloads keeps the node the gauges use.
+  var fromUrl = null;
+  try {{
+    var encoded = new URLSearchParams(location.search).get('state');
+    if (encoded) {{
+      var states = JSON.parse(atob(decodeURIComponent(encoded)));
+      var selectedNode = states && states[0] && states[0].params
+        ? states[0].params.selectedNode : null;
+      if (selectedNode && selectedNode.entityId && selectedNode.entityId.id) {{
+        fromUrl = selectedNode.entityId.id;
+      }}
+    }}
+  }} catch (e) {{}}
+  var current = ctx.stateController.getStateParams().selectedNode;
+  var fromState = current && current.entityId && current.entityId.id
+    ? current.entityId.id : null;
+  return fromUrl || fromState || this.nodes[0].id;
+}})();
+setTimeout(() => {{
+  var select = document.getElementById('jalsanket-node-selector');
+  if (select) {{ select.value = this.selected; }}
+}}, 0);
+this.selectNode = (id) => {{
+  var node = this.nodes.find(function(item) {{ return item.id === id; }}) || this.nodes[0];
+  this.selected = node.id;
+  var params = Object.assign({{}}, ctx.stateController.getStateParams(), {{
+    selectedNode: {{ entityId: node.entityId, entityName: node.entityName }}
+  }});
+  ctx.stateController.updateState(null, params, false);
+  ctx.detectChanges();
+}};
+"""
+    html = """<div class="node-picker">
+  <label for="jalsanket-node-selector">Current node</label>
+  <select id="jalsanket-node-selector" [value]="selected"
+          (change)="selectNode($event.target.value)">
+    <option *ngFor="let node of nodes" [value]="node.id"
+            [selected]="node.id === selected">{{node.label}}</option>
+  </select>
+  <span class="node-picker-hint">Sets the three gauges below</span>
+</div>"""
+    css = """.node-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  box-sizing: border-box;
+  font-family: Roboto, system-ui, sans-serif;
+  color: #37474f;
+}
+.node-picker label { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.node-picker select {
+  min-width: 210px;
+  max-width: 100%;
+  padding: 4px 6px;
+  border: 1px solid #cfd8dc;
+  border-radius: 4px;
+  background: #fff;
+  color: #263238;
+  font-size: 12px;
+}
+.node-picker-hint { font-size: 11px; color: #78909c; white-space: nowrap; }
+@media (max-width: 900px) { .node-picker-hint { display: none; } }
+"""
+    return {
+        "datasources": [],
+        "timewindow": {"realtime": {"timewindowMs": 60000}},
+        "showTitle": False,
+        "backgroundColor": "rgba(255, 255, 255, 0)",
+        "color": "rgba(0, 0, 0, 0.87)",
+        "padding": "0",
+        "settings": {
+            "type": "ANGULAR",
+            "html": html,
+            "css": css,
+            "js": javascript,
+            "resources": [],
+        },
+        "title": "Current node selector",
+        "dropShadow": False,
+        "enableFullscreen": False,
+        "widgetStyle": {},
+        "widgetCss": "",
+        "pageSize": 1024,
+        "noDataDisplayMessage": "",
+        "configMode": "basic",
+    }
+
+
 def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
                           fleet_config: Optional[FleetConfig] = None) -> dict:
     """Build the importable ThingsBoard Cloud dashboard document.
 
     When ``device_ids`` are known (after provisioning), the fleet alias is an
-    explicit entity list. Otherwise it selects the three exact device names so
-    the artifact never depends on a mutable device-type filter.
+    explicit entity list, matching the live alias. Otherwise it selects the three
+    exact device names so the artifact never depends on a mutable device-type
+    filter.
     """
     nodes = fleet_config.nodes if fleet_config else DEFAULT_NODE_SPECS
     if device_ids:
@@ -947,6 +835,7 @@ def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
             "type": "entityList",
             "entityType": "DEVICE",
             "entityList": list(device_ids),
+            "resolveMultiple": True,
         }
     else:
         pattern = "(" + "|".join(re.escape(node.device_name) for node in nodes) + ")"
@@ -954,7 +843,11 @@ def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
             "type": "entityName",
             "entityType": "DEVICE",
             "entityNameFilter": pattern,
+            "resolveMultiple": True,
         }
+    selected_default = (
+        {"entityType": "DEVICE", "id": device_ids[0]} if device_ids else None
+    )
 
     widgets: dict[str, dict] = {}
     layout: dict[str, dict] = {}
@@ -988,9 +881,9 @@ def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
         _cloud_key("turbidity_ntu", "timeseries", "Turbidity reading", "#2196f3", 1),
         _cloud_key("tds_ppm", "timeseries", "TDS reading", "#4caf50", 1),
     ]
-    add("system_status", "Water Safety Incident", 24, 4, 0, 0,
+    add("system_status", "JalSanket Water Safety · Rasuwa Monitoring Area", 24, 4, 0, 0,
         _cloud_markdown_config(
-            "Water Safety Incident", summary_keys,
+            "JalSanket Water Safety · Rasuwa Monitoring Area", summary_keys,
             javascript=SYSTEM_STATUS_JS, css=SYSTEM_STATUS_CSS,
         ))
     add("node_status", "Monitoring locations / water sources → JalSanket nodes", 24, 5, 4, 0,
@@ -1074,26 +967,26 @@ def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
         "title": "Rasuwa area — water sources (OpenStreetMap)",
     })
 
-    add("measurements_header", "Selected location / node details → measurements → trends", 24, 1, 16, 0,
+    add("measurements_header", "Selected location / node details → measurements → trends", 18, 1, 16, 0,
         _cloud_markdown_config(
             "Selected location / node details → measurements → trends", [],
             markdown=(
-                "**Dhunche water source · JalSanket Node 01** — current measurements "
-                "below belong to this node; the trend charts cover all three locations. "
-                "During an incident, the banner above names the affected source and shows "
-                "its current values."
+                "**Selected location / node → measurements → trends** — use the "
+                "dropdown to change the three current gauges; trend charts cover "
+                "all three locations."
             ),
         ))
+    add("node_selector", "Current node selector", 6, 1, 16, 18,
+        _node_selector_config(nodes, device_ids or []))
 
-    node01_id = device_ids[0] if device_ids else None
     for (widget_id, title, key_name, label, unit, decimals, maximum,
          ticks, safe_range, bands, col) in (
-        ("ph_gauge", "pH — Dhunche (Node 01)", "ph", "pH", "pH", 2, 14,
+        ("ph_gauge", "pH — selected node", "ph", "pH", "pH", 2, 14,
          (0, PH_LOW_TRIGGER, PH_HIGH_TRIGGER, 14), "SAFE 6.5-8.5 pH",
          ((0, PH_LOW_TRIGGER, GAUGE_UNSAFE_COLOR),
           (PH_LOW_TRIGGER, PH_HIGH_TRIGGER, GAUGE_SAFE_COLOR),
           (PH_HIGH_TRIGGER, None, GAUGE_UNSAFE_COLOR)), 0),
-        ("turbidity_gauge", "Turbidity — Dhunche (Node 01)", "turbidity_ntu",
+        ("turbidity_gauge", "Turbidity — selected node", "turbidity_ntu",
          "Turbidity", "NTU", 1, 300,
          (0, HIGH_TURBIDITY_TRIGGER, GROSS_CONTAMINATION_TRIGGER, 300),
          "SAFE 0-50 NTU",
@@ -1101,14 +994,14 @@ def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
           (HIGH_TURBIDITY_TRIGGER, GROSS_CONTAMINATION_TRIGGER,
            GAUGE_UNSAFE_COLOR),
           (GROSS_CONTAMINATION_TRIGGER, None, GAUGE_CRITICAL_COLOR)), 8),
-        ("tds_gauge", "TDS — Dhunche (Node 01)", "tds_ppm", "TDS", "ppm", 1,
+        ("tds_gauge", "TDS — selected node", "tds_ppm", "TDS", "ppm", 1,
          1000, (0, HIGH_TDS_TRIGGER, 1000), "SAFE 0-500 ppm",
          ((0, HIGH_TDS_TRIGGER, GAUGE_SAFE_COLOR),
           (HIGH_TDS_TRIGGER, None, GAUGE_UNSAFE_COLOR)), 16),
     ):
         add(widget_id, title, 8, 5, 17, col, _cloud_gauge_config(
             title, key_name, label, unit, decimals, 0, maximum, ticks,
-            safe_range, bands, node01_id,
+            safe_range, bands, SELECTED_NODE_ALIAS,
         ))
 
     # One chart per metric: turbidity (0-300 NTU), pH (0-14) and TDS (0-1000 ppm)
@@ -1182,10 +1075,20 @@ def build_cloud_dashboard(device_ids: Optional[list[str]] = None,
             },
             "entityAliases": {
                 FLEET_ALIAS: {
-                    "id": FLEET_ALIAS,
+                    "id": FLEET_ALIAS_ID,
                     "alias": "JalSanket Fleet",
                     "filter": alias_filter,
-                }
+                },
+                SELECTED_NODE_ALIAS: {
+                    "id": SELECTED_NODE_ALIAS_ID,
+                    "alias": "JalSanket Selected Node",
+                    "filter": {
+                        "type": "stateEntity",
+                        "resolveMultiple": False,
+                        "stateEntityParamName": "selectedNode",
+                        "defaultStateEntity": selected_default,
+                    },
+                },
             },
             "filters": {},
             "timewindow": {
